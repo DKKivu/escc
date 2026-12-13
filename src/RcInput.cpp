@@ -1,72 +1,111 @@
-#include "RcInput.hpp"
-#include "Config.hpp"
+#include "RcInput.h"
+#include "Config.h"
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 
 static const char* TAG = "RcInput";
 
-// Очередь должна быть создана до инициализации RMT
 RcInput::RcInput() {
     eventQueue = xQueueCreate(16, sizeof(RcEvent));
+
+    recv_cfg.signal_range_min_ns = Config::RMT_RX_MIN_NS;
+    recv_cfg.signal_range_max_ns = Config::RMT_RX_MAX_NS;
+}
+
+RcInput::~RcInput() {
+    for (int i = 0; i < NUM_CH; ++i) {
+        if (channels[i]) {
+            rmt_disable(channels[i]);
+            rmt_del_channel(channels[i]);
+            channels[i] = nullptr;
+        }
+        if (rxBuffers[i]) {
+            heap_caps_free(rxBuffers[i]);
+            rxBuffers[i] = nullptr;
+        }
+    }
+    if (eventQueue) {
+        vQueueDelete(eventQueue);
+        eventQueue = nullptr;
+    }
 }
 
 bool RcInput::init() {
-    // Настройка 4 каналов RMT на приём
     for (int i = 0; i < NUM_CH; ++i) {
-        channels[i] = (rmt_channel_t)(i); // RMT0-3
-        
-        rmt_config_t config = RMT_DEFAULT_CONFIG_RX(Config::PIN_RMT_RX[i], channels[i]);
-        config.clk_div = 80; // 80 МГц / 80 = 1 МГц (1 тик = 1 мкс)
-        config.mem_block_num = 1; // Достаточно для одного импульса
-        
-        if (rmt_config(&config) != ESP_OK) {
-            ESP_LOGE(TAG, "RMT Config failed for ch %d", i);
+        rmt_rx_channel_config_t rx_cfg = {};
+        rx_cfg.gpio_num           = static_cast<gpio_num_t>(Config::PIN_RMT_RX[i]);
+        rx_cfg.clk_src            = RMT_CLK_SRC_DEFAULT;
+        rx_cfg.resolution_hz      = 1000000;                   // 1 тик = 1 мкс
+        rx_cfg.mem_block_symbols  = Config::RMT_RX_MEM_BLOCK_SYMBOLS;
+        rx_cfg.flags.with_dma     = true;
+
+        if (rmt_new_rx_channel(&rx_cfg, &channels[i]) != ESP_OK) {
+            ESP_LOGE(TAG, "rmt_new_rx_channel failed for ch %d", i);
             return false;
         }
-        
-        // Регистрация ISR (IRAM)
-        rmt_isr_register(rmt_isr_handler, (void*)this, ESP_INTR_FLAG_IRAM, nullptr);
-        
-        // Включаем приём, ожидаем idle уровень > 2мс (для RC PWM)
-        rmt_set_idle_thres(channels[i], 20000); // 20ms в тиках (1us tick)
-        rmt_rx_start(channels[i], true);
+
+        rmt_rx_event_callbacks_t cbs = {};
+        cbs.on_recv_done = &RcInput::onRecvDone;
+        if (rmt_rx_register_event_callbacks(channels[i], &cbs, this) != ESP_OK) {
+            ESP_LOGE(TAG, "register callbacks failed for ch %d", i);
+            return false;
+        }
+
+        rxBuffers[i] = static_cast<rmt_symbol_word_t*>(
+            heap_caps_malloc(RX_BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (!rxBuffers[i]) {
+            ESP_LOGE(TAG, "buffer alloc failed for ch %d", i);
+            return false;
+        }
+
+        if (rmt_enable(channels[i]) != ESP_OK) {
+            ESP_LOGE(TAG, "rmt_enable failed for ch %d", i);
+            return false;
+        }
+
+        if (rmt_receive(channels[i], rxBuffers[i], RX_BUFFER_BYTES, &recv_cfg) != ESP_OK) {
+            ESP_LOGE(TAG, "rmt_receive failed for ch %d", i);
+            return false;
+        }
     }
+    ESP_LOGI(TAG, "RcInput initialized (DMA, %d channels)", NUM_CH);
     return true;
 }
 
-// ISR: Только чтение данных и отправка в очередь. Без логов и тяжелых вызовов!
-void IRAM_ATTR RcInput::rmt_isr_handler(void* arg) {
-    RcInput* self = static_cast<RcInput*>(arg);
+bool IRAM_ATTR RcInput::onRecvDone(rmt_channel_handle_t channel,
+                                   const rmt_rx_done_event_data_t* edata,
+                                   void* user_data) {
+    RcInput* self = static_cast<RcInput*>(user_data);
+    if (!edata || edata->num_symbols == 0) return false;
+
     for (int i = 0; i < NUM_CH; ++i) {
-        uint32_t status = 0;
-        rmt_get_status(self->channels[i], &status);
-        
-        if (status & RMT_RX_END_INT_ST) {
-            // Получаем данные
-            RingbufHandle_t rb = nullptr;
-            rmt_get_ringbuf_handle(self->channels[i], &rb);
-            size_t rx_size = 0;
-            
-            // Читаем из ringbuffer (DMA/APB режим)
-            rmt_item32_t* items = (rmt_item32_t*)xRingbufferReceive(rb, &rx_size, 0);
-            if (items && rx_size > 0) {
-                // Первый элемент содержит длительность высокого уровня (наш импульс)
-                // В RC PWM обычно high pulse -> low period
-                uint32_t duration = items[0].duration0; 
-                
-                RcEvent ev = { (uint8_t)i, (uint16_t)duration };
-                BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-                xQueueSendFromISR(self->eventQueue, &ev, &xHigherPriorityTaskWoken);
-                
-                vRingbufferReturnItem(rb, (void*)items);
-                if (xHigherPriorityTaskWoken) portYIELD_FROM_ISR();
+        if (self->channels[i] == channel) {
+            uint32_t duration = edata->received_symbols[0].duration0;
+            // Простая валидация диапазона RC-импульса
+            if (duration >= 500 && duration <= 2500) {
+                RcEvent ev = { static_cast<uint8_t>(i), static_cast<uint16_t>(duration) };
+                BaseType_t woken = pdFALSE;
+                xQueueSendFromISR(self->eventQueue, &ev, &woken);
+                if (woken == pdTRUE) {
+                    portYIELD_FROM_ISR();
+                }
             }
-            // Перезапуск приёма
-            rmt_rx_start(self->channels[i], true);
-            rmt_clear_intr(self->channels[i], RMT_RX_END_INT_ST);
+            break;
         }
+    }
+    return false;
+}
+
+void RcInput::rearm(int ch) {
+    if (channels[ch]) {
+        rmt_receive(channels[ch], rxBuffers[ch], RX_BUFFER_BYTES, &recv_cfg);
     }
 }
 
 bool RcInput::getEvent(RcEvent& ev, TickType_t wait) {
-    return xQueueReceive(eventQueue, &ev, wait) == pdTRUE;
+    if (xQueueReceive(eventQueue, &ev, wait) == pdTRUE) {
+        rearm(ev.channel);
+        return true;
+    }
+    return false;
 }

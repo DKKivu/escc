@@ -1,26 +1,31 @@
 #pragma once
-#include "MotorChannel.hpp"
-#include "RcInput.hpp"
+#include "MotorChannel.h"
+#include "RcInput.h"
+#include "Config.h"
 
 class RoverSystem {
 public:
     RoverSystem();
     void begin();
-    // Задача для Ядра 0 (Обработка входов)
+
     static void taskInput(void* arg);
-    // Задача для Ядра 1 (Запись выходов)
     static void taskOutput(void* arg);
 
 private:
     RcInput rcIn;
-    MotorChannel motors[4];
-    
-    // Маппинг: [0]=RightFront, [1]=RightRear, [2]=LeftRear, [3]=LeftFront
-    // Входы: S1->RightFront, S2->RightRear, S3->LeftRear, S4->LeftFront
-    
-    // Последние временные метки для failsafe
-    uint32_t lastValidPulseMs[4];
-    
+    MotorChannel motors[4] = {
+        MotorChannel(0, Config::PIN_SPD[0], Config::PIN_DIR[0], Config::PIN_BRK[0],
+                     Config::INVERT_DIR[0], Config::INVERT_BRK[0]),
+        MotorChannel(1, Config::PIN_SPD[1], Config::PIN_DIR[1], Config::PIN_BRK[1],
+                     Config::INVERT_DIR[1], Config::INVERT_BRK[1]),
+        MotorChannel(2, Config::PIN_SPD[2], Config::PIN_DIR[2], Config::PIN_BRK[2],
+                     Config::INVERT_DIR[2], Config::INVERT_BRK[2]),
+        MotorChannel(3, Config::PIN_SPD[3], Config::PIN_DIR[3], Config::PIN_BRK[3],
+                     Config::INVERT_DIR[3], Config::INVERT_BRK[3])
+    };
+
+    uint32_t lastValidPulseMs[4] = {0};
+
     void processChannel(uint8_t ch, uint16_t pulse_us);
     void checkFailsafe();
 };
